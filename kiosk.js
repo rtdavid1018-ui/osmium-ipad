@@ -3,7 +3,8 @@
    지금 상태(영상/사이트)는 sessionStorage 에 적어 두어 페이지를 옮겨도 이어진다.
 
    ===== 설정 ===== */
-var IDLE_SECONDS   = 30;        // 웹사이트에서 이 시간(초) 동안 아무 터치가 없으면 영상으로
+var IDLE_SECONDS   = 30;        // 누가 웹사이트를 만졌다면: 마지막으로 만진 뒤 이 시간(초)이 지나면 영상 1회 재생
+var SITE_SECONDS   = 60;        // 영상이 끝나고 나온 웹사이트를 아무도 안 만지면: 이 시간(초) 뒤 영상 1회 재생
 var FADE_MS        = 1500;      // 영상 ↔ 웹사이트 전환 페이드(밀리초)
 var VIDEO_FIT      = 'contain'; // 'contain': 잘림 없이 위아래 검은 여백 / 'cover': 꽉 채우고 좌우를 잘라냄
 var SOUND_DEFAULT  = true;      // 소리 켜짐(true) / 꺼짐(false). 버튼으로 바꾸면 그 상태가 기억됨
@@ -15,9 +16,11 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
 
 (function () {
   var root = document.documentElement;
-  var K = 'osmiumKiosk.mode';
+  var K = 'osmiumKiosk.mode', KT = 'osmiumKiosk.touched';
   function getMode() { try { return sessionStorage.getItem(K) || 'video'; } catch (e) { return 'video'; } }
   function saveMode(m) { try { sessionStorage.setItem(K, m); } catch (e) {} }
+  function getTouched() { try { return sessionStorage.getItem(KT) === '1'; } catch (e) { return false; } }
+  function saveTouched(v) { try { sessionStorage.setItem(KT, v ? '1' : '0'); } catch (e) {} }
 
   var attract = document.getElementById('k-attract');
   var reel = document.getElementById('k-reel');
@@ -36,8 +39,11 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
   var isHome = page === 'index.html';
   var mode = getMode();          // 'video' | 'site' | 'enter'
   var fresh = true;              // 이 페이지가 손대지 않은 첫 화면 상태인지 (아니면 터치 시 홈으로 새로 연다)
-  var manualAt = 0;              // ▶ 버튼으로 영상을 튼 시각
+  var manual = false;            // 지금 영상이 ▶ 버튼으로 튼 것인지
   var lastActivity = Date.now();
+  var revealAt = Date.now();     // 웹사이트가 나온 시각
+  var touched = getTouched();    // 웹사이트가 나온 뒤 누가 만졌는지 (페이지를 옮겨도 이어짐)
+  reel.loop = false;             // 영상은 한 번만 재생하고 끝나면 웹사이트로
   var fadeTimer = null;
 
   function setView(v) {          // 화면 표시 상태: 'video' | 'fadein' | 'fadeout' | 'none'
@@ -101,14 +107,17 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
   soundBtn.addEventListener('click', function (e) { e.stopPropagation(); setSound(!soundOn || audioBlocked); lastActivity = Date.now(); });
 
   /* ---------- 전환 ---------- */
-  function showVideo(manual) {
+  function showVideo(isManual) {
     if (mode === 'video') return;
     mode = 'video'; saveMode('video');
-    fresh = false;                                   // 사이트를 본 뒤이므로 다음 터치 땐 홈을 새로 연다
-    manualAt = manual ? Date.now() : 0;
+    // 누가 만졌던 페이지면 다음 터치 땐 홈을 새로 연다 (아무도 안 만진 홈이면 그 자리에서 영상만 걷힘)
+    fresh = fresh && !touched && isHome && window.scrollY < 2;
+    manual = !!isManual;
     try { var a = document.activeElement; if (a && a !== document.body && a.blur) a.blur(); } catch (e) {}  // 화면 키보드 내림
     clearTimeout(fadeTimer);
+    if (reel.error) reloadReel();                    // 전에 오류가 났던 영상이면 새로 불러옴
     reel.currentTime = 0;
+    lastProgress = Date.now();
     if (VOLUME_OK) reel.volume = 0;
     playReel();
     fadeVolume(1, FADE_MS);
@@ -119,7 +128,7 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
 
   function hideVideoInPlace() {
     mode = 'site'; saveMode('site');
-    lastActivity = Date.now();
+    revealAt = Date.now();
     if (!VOLUME_OK) reel.muted = true;
     fadeVolume(0, FADE_MS);
     setView('fadeout');                              // 서서히 사라짐, 터치는 바로 사이트로 통과
@@ -131,46 +140,72 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
     }, FADE_MS + 50);
   }
 
-  function leaveVideo() {
+  // byTouch: 영상 도중 화면을 터치함 / 아니면 영상이 끝까지 재생됨
+  function leaveVideo(byTouch) {
     if (mode !== 'video') return;
-    var manualRecent = manualAt && Date.now() - manualAt < IDLE_SECONDS * 1000;
-    if ((fresh && isHome && window.scrollY < 2) || manualRecent) { hideVideoInPlace(); return; }
+    touched = !!byTouch || manual;               // 사람이 있었는지 (▶ 버튼을 누른 사람 포함)
+    saveTouched(touched);
+    lastActivity = Date.now();
+    if ((fresh && isHome && window.scrollY < 2) || manual) { manual = false; hideVideoInPlace(); return; }
     // 이전 관람객이 보던 페이지 → 홈을 새로 열고, 검은 화면에서 서서히 홈이 나타나게
     saveMode('enter');
     reel.pause();
     location.replace('index.html');
   }
+  reel.addEventListener('ended', function () { if (mode === 'video') leaveVideo(false); });
 
   // 영상 화면 터치 → 웹사이트 (이 리스너는 영상 화면에만 걸리고, 영상이 꺼지면 display:none 이라 스크롤과 무관)
   ['touchstart', 'pointerdown', 'wheel'].forEach(function (t) {
     attract.addEventListener(t, function (e) {
       if (mode !== 'video') return;
       if (e.cancelable) e.preventDefault();
-      leaveVideo();
+      leaveVideo(true);
     }, { passive: false });
   });
   playBtn.addEventListener('click', function (e) { e.stopPropagation(); showVideo(true); });
 
   // 사이트에서의 활동 기록: 전부 passive (스크롤을 절대 기다리게 하지 않음)
-  function activity() { lastActivity = Date.now(); }
+  function activity() {
+    lastActivity = Date.now();
+    if (mode === 'site' && !touched) { touched = true; saveTouched(true); }
+  }
   ['touchstart', 'touchmove', 'pointerdown', 'scroll', 'wheel', 'keydown', 'input'].forEach(function (t) {
     window.addEventListener(t, activity, { capture: true, passive: true });
   });
   ['touchend', 'click'].forEach(function (t) { document.addEventListener(t, unlockMedia, { capture: true, passive: true }); });
   window.addEventListener('keydown', function (e) {
     if (e.key === 'm' || e.key === 'M' || e.key === 'ㅡ') { setSound(!soundOn || audioBlocked); return; }
-    if (mode === 'video') { e.preventDefault(); leaveVideo(); }
+    if (mode === 'video') { e.preventDefault(); leaveVideo(true); }
   });
   setInterval(function () {
-    if (mode === 'site' && Date.now() - lastActivity > IDLE_SECONDS * 1000) showVideo(false);
+    if (mode === 'site') {
+      // 만지는 사람이 있으면 마지막 터치 뒤 30초, 아무도 안 만졌으면 웹사이트가 나온 뒤 1분
+      var quiet = Date.now() - Math.max(lastActivity, revealAt);
+      if (quiet > (touched ? IDLE_SECONDS : SITE_SECONDS) * 1000) showVideo(false);
+    }
     if (mode === 'site') updatePlayBtnColor();
   }, 500);
 
   // 영상이 예기치 않게 멈추면 다시 재생, 오류 시 다시 불러오기
   reel.addEventListener('pause', function () {
-    setTimeout(function () { if (mode === 'video' && reel.paused && document.visibilityState === 'visible') playReel(); }, 300);
+    setTimeout(function () { if (mode === 'video' && reel.paused && !reel.ended && document.visibilityState === 'visible') playReel(); }, 300);
   });
-  reel.addEventListener('error', function () { setTimeout(function () { reel.load(); if (mode === 'video') playReel(); }, 2000); });
+  // 재생 오류·멈춤 복구: 새로 불러와 다시 시도, 두 번 실패하면 검은 화면에 갇히지 않게 웹사이트로
+  var VIDEO_SRC = '../osmium_main.mp4', retries = 0, lastT = -1, lastProgress = Date.now();
+  function reloadReel() { reel.src = VIDEO_SRC + '?r=' + Date.now(); reel.load(); }
+  function recover() {
+    if (mode !== 'video') return;
+    if (++retries > 2) { retries = 0; leaveVideo(false); return; }
+    reloadReel(); playReel();
+    lastProgress = Date.now();
+  }
+  reel.addEventListener('error', function () { setTimeout(recover, 1000); });
+  reel.addEventListener('playing', function () { retries = 0; });
+  setInterval(function () {
+    if (mode !== 'video' || document.visibilityState !== 'visible' || reel.ended) { lastProgress = Date.now(); return; }
+    if (reel.currentTime !== lastT) { lastT = reel.currentTime; lastProgress = Date.now(); return; }
+    if (Date.now() - lastProgress > 8000) recover();     // 8초 넘게 영상이 안 움직이면
+  }, 1000);
 
   // ▶ 버튼 색: 머리글이 어두우면(홈 첫 화면) 흰색, 밝으면 검은색
   function updatePlayBtnColor() {
@@ -212,7 +247,8 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
 
   /* ---------- 시작 ---------- */
   window.osmiumKiosk = { showVideo: showVideo, leaveVideo: leaveVideo,
-    get mode() { return mode; }, get fresh() { return fresh; }, set idle(s) { IDLE_SECONDS = s; },
+    get mode() { return mode; }, get fresh() { return fresh; }, get touched() { return touched; },
+    set idle(s) { IDLE_SECONDS = s; }, set siteIdle(s) { SITE_SECONDS = s; },
     get state() { return { mode: mode, muted: reel.muted, paused: reel.paused, blocked: audioBlocked, unlocked: unlocked, volOk: VOLUME_OK, t: reel.currentTime, w: reel.videoWidth }; } };
   updateSoundBtn();
   keepAwake();
