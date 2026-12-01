@@ -7,8 +7,7 @@ var IDLE_SECONDS   = 30;        // 누가 웹사이트를 만졌다면: 마지�
 var SITE_SECONDS   = 60;        // 영상이 끝나고 나온 웹사이트를 아무도 안 만지면: 이 시간(초) 뒤 영상 1회 재생
 var FADE_MS        = 1500;      // 영상 ↔ 웹사이트 전환 페이드(밀리초)
 var VIDEO_FIT      = 'contain'; // 'contain': 잘림 없이 위아래 검은 여백 / 'cover': 꽉 채우고 좌우를 잘라냄
-var SOUND_DEFAULT  = true;      // 소리 켜짐(true) / 꺼짐(false). 버튼으로 바꾸면 그 상태가 기억됨
-var SHOW_SOUND_BTN = true;      // false: 소리 버튼 숨김
+var SOUND          = true;      // 영상 소리 (false: 항상 무음). 소리 버튼은 없음
 var SHOW_PLAY_BTN  = true;      // 웹사이트 우측 상단 "영상 보기(▶)" 버튼
 var SHOW_HINT      = false;     // true: 영상 위에 "TOUCH TO EXPLORE" 표시
 var HINT_TEXT      = 'TOUCH TO EXPLORE';
@@ -24,14 +23,12 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
 
   var attract = document.getElementById('k-attract');
   var reel = document.getElementById('k-reel');
-  var soundBtn = document.getElementById('k-sound');
   var playBtn = document.getElementById('k-play');
   var statusEl = document.getElementById('k-status');
   if (!attract || !reel) return;
 
   root.style.setProperty('--k-fade', FADE_MS + 'ms');
   root.style.setProperty('--k-fit', VIDEO_FIT);
-  if (!SHOW_SOUND_BTN) soundBtn.style.display = 'none';
   if (!SHOW_PLAY_BTN) playBtn.style.display = 'none';
   if (SHOW_HINT) { var h = document.createElement('div'); h.id = 'k-hint'; h.textContent = HINT_TEXT; attract.appendChild(h); }
 
@@ -50,19 +47,21 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
     root.setAttribute('data-kiosk', v === 'none' ? 'site' : v === 'video' ? 'video' : v);
   }
 
-  /* ---------- 소리 (아이패드 Safari 규칙은 index 설명과 같음) ---------- */
-  var VOLUME_OK = (function () {
+  /* ---------- 소리 ----------
+     아이패드 Safari 규칙: 소리 있는 영상은 "이 페이지에서 사람이 화면을 터치한 순간"에 한 번 재생해 둔 영상만
+     나중에 혼자 소리 내며 재생할 수 있다. 페이지를 새로 열면 이 허락은 사라진다.
+     그래서 ① 터치할 때마다(아직 허락 전이면) 영상을 아주 잠깐 재생→정지해 허락을 받아 두고
+           ② 영상을 끝낼 때 무음(muted)으로 바꾸지 않으며(다시 켤 때 막힐 수 있음)
+           ③ 아무도 없을 때(영상이 끝까지 재생됐을 때)는 페이지를 새로 열지 않는다.
+     허락 전이라 무음으로 재생 중이면, 영상 위 첫 터치는 소리를 켜고(영상은 계속) 다음 터치부터 웹사이트로. */
+  var VOLUME_OK = (function () {   // 아이패드는 volume 을 못 바꿈 → 페이드 없이 바로 멈춤
     try { var a = document.createElement('audio'); a.volume = 0.5; return Math.abs(a.volume - 0.5) < 0.01; } catch (e) { return false; }
   })();
-  var soundOn = SOUND_DEFAULT;
-  try { var sv = localStorage.getItem('osmiumSound'); if (sv === 'on') soundOn = true; if (sv === 'off') soundOn = false; } catch (e) {}
-  var audioBlocked = false, unlocked = false, volumeAnim = null;
+  var audioBlocked = false;        // 소리 허락 전이라 무음으로 재생 중
+  var blessed = false;             // 이 페이지에서 터치로 소리 허락을 받아 둠
+  var soundTapAt = 0;              // 이번 영상에서 "소리 켜기 터치"를 한 시각
+  var volumeAnim = null;
 
-  function updateSoundBtn() {
-    var muted = !soundOn || audioBlocked;
-    soundBtn.classList.toggle('k-muted', muted);
-    soundBtn.setAttribute('aria-label', muted ? '소리 켜기' : '소리 끄기');
-  }
   function fadeVolume(to, ms) {
     clearInterval(volumeAnim);
     if (!VOLUME_OK) return;
@@ -75,36 +74,34 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
   }
   function playReel() {
     reel.preload = 'auto';
-    reel.muted = !soundOn;
+    reel.muted = !SOUND;
     var p = reel.play();
     if (p && p.then) p.then(function () {
-      if (soundOn && !reel.muted && audioBlocked) { audioBlocked = false; updateSoundBtn(); }
+      if (!reel.muted) { audioBlocked = false; blessed = true; }
     }, function (err) {
-      if (mode !== 'video' || !err || err.name !== 'NotAllowedError') return;
-      audioBlocked = soundOn; updateSoundBtn();
+      if (mode !== 'video' || !err || err.name !== 'NotAllowedError' || reel.muted) return;
+      audioBlocked = true; blessed = false;      // 소리 허락 전 → 일단 무음으로 재생
       reel.muted = true; reel.play().catch(function () {});
     });
   }
-  // 손을 뗄 때(touchend/click) = Safari 가 소리 재생을 허락하는 시점. 이 페이지에서 한 번이면 충분
-  function unlockMedia() {
-    if (unlocked) return;
-    unlocked = true;
+  // 손을 뗄 때(touchend/click) = Safari 가 소리 재생을 허락하는 순간
+  function onGesture() {
+    if (!SOUND) return;
     if (mode === 'video') {
-      reel.muted = !soundOn;
-      reel.play().then(function () { audioBlocked = false; updateSoundBtn(); }, function () {});
-    } else {
-      reel.muted = true;
-      reel.play().then(function () { if (mode !== 'video') reel.pause(); }, function () {});
-      if (audioBlocked) { audioBlocked = false; updateSoundBtn(); }
+      if (reel.muted || audioBlocked) {
+        reel.muted = false;
+        reel.play().then(function () { audioBlocked = false; blessed = true; }, function () {});
+      }
+      return;
     }
+    // 웹사이트 화면: 영상이 완전히 숨은 상태일 때 잠깐 재생→정지로 허락만 받아 둠 (소리·화면 변화 없음)
+    if (blessed || !reel.paused || root.getAttribute('data-kiosk') !== 'site') return;
+    blessed = true;
+    reel.muted = false;
+    var p = reel.play();
+    reel.pause();
+    if (p && p.catch) p.catch(function () {});
   }
-  function setSound(on) {
-    soundOn = on; audioBlocked = false; unlocked = true;
-    try { localStorage.setItem('osmiumSound', on ? 'on' : 'off'); } catch (e) {}
-    if (mode === 'video') { clearInterval(volumeAnim); if (VOLUME_OK) reel.volume = 1; reel.muted = !on; reel.play().catch(function () {}); }
-    updateSoundBtn();
-  }
-  soundBtn.addEventListener('click', function (e) { e.stopPropagation(); setSound(!soundOn || audioBlocked); lastActivity = Date.now(); });
 
   /* ---------- 전환 ---------- */
   function showVideo(isManual) {
@@ -116,6 +113,7 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
     try { var a = document.activeElement; if (a && a !== document.body && a.blur) a.blur(); } catch (e) {}  // 화면 키보드 내림
     clearTimeout(fadeTimer);
     if (reel.error) reloadReel();                    // 전에 오류가 났던 영상이면 새로 불러옴
+    soundTapAt = 0;
     reel.currentTime = 0;
     lastProgress = Date.now();
     if (VOLUME_OK) reel.volume = 0;
@@ -126,11 +124,11 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
     requestAnimationFrame(function () { setView('video'); });   // 서서히 나타남
   }
 
-  function hideVideoInPlace() {
+  function hideVideoInPlace(byTouch) {
     mode = 'site'; saveMode('site');
     revealAt = Date.now();
-    if (!VOLUME_OK) reel.muted = true;
-    fadeVolume(0, FADE_MS);
+    if (VOLUME_OK) fadeVolume(0, FADE_MS);
+    else if (byTouch) reel.pause();                  // 아이패드: 소리를 줄일 수 없으니 바로 멈춤 (무음 전환은 안 함)
     setView('fadeout');                              // 서서히 사라짐, 터치는 바로 사이트로 통과
     clearTimeout(fadeTimer);
     fadeTimer = setTimeout(function () {
@@ -146,8 +144,18 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
     touched = !!byTouch || manual;               // 사람이 있었는지 (▶ 버튼을 누른 사람 포함)
     saveTouched(touched);
     lastActivity = Date.now();
-    if ((fresh && isHome && window.scrollY < 2) || manual) { manual = false; hideVideoInPlace(); return; }
-    // 이전 관람객이 보던 페이지 → 홈을 새로 열고, 검은 화면에서 서서히 홈이 나타나게
+    if ((fresh && isHome && window.scrollY < 2) || manual) { manual = false; hideVideoInPlace(byTouch); return; }
+    if (!byTouch) {
+      // 영상이 끝까지 재생됨 = 주변에 사람 없음. 페이지를 새로 열면 다음 영상 소리가 막히므로
+      // 그 자리에서 페이지 맨 위로 올리고 웹사이트를 보여 줌
+      try { var a = document.activeElement; if (a && a !== document.body && a.blur) a.blur(); } catch (e) {}
+      try { window.scrollTo({ top: 0, left: 0, behavior: 'instant' }); } catch (e) { window.scrollTo(0, 0); }
+      fresh = isHome;
+      hideVideoInPlace(false);
+      return;
+    }
+    // 영상 도중 터치 + 이전 관람객이 보던 페이지 → 홈을 새로 열고, 검은 화면에서 서서히 홈이 나타나게
+    mode = 'leaving';                            // 같은 터치의 pointerdown·touchstart 가 두 번 부르지 않게
     saveMode('enter');
     reel.pause();
     location.replace('index.html');
@@ -159,6 +167,12 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
     attract.addEventListener(t, function (e) {
       if (mode !== 'video') return;
       if (e.cancelable) e.preventDefault();
+      // 소리 허락 전(무음 재생 중)이면 첫 터치는 소리 켜기 (손을 뗄 때 onGesture 가 켬)
+      if (SOUND && audioBlocked && t !== 'wheel') {
+        var now = Date.now();
+        if (!soundTapAt) soundTapAt = now;
+        if (now - soundTapAt < 500) return;      // 같은 첫 터치(pointerdown·touchstart 둘 다 옴)
+      }
       leaveVideo(true);
     }, { passive: false });
   });
@@ -169,12 +183,13 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
     lastActivity = Date.now();
     if (mode === 'site' && !touched) { touched = true; saveTouched(true); }
   }
-  ['touchstart', 'touchmove', 'pointerdown', 'scroll', 'wheel', 'keydown', 'input'].forEach(function (t) {
+  ['touchstart', 'touchmove', 'pointerdown', 'wheel', 'keydown', 'input'].forEach(function (t) {
     window.addEventListener(t, activity, { capture: true, passive: true });
   });
-  ['touchend', 'click'].forEach(function (t) { document.addEventListener(t, unlockMedia, { capture: true, passive: true }); });
+  // 스크롤 자체는 "사람이 만짐"으로 치지 않음 (페이지가 스스로 움직이는 경우가 있어서). 관성 스크롤 중엔 시간만 연장
+  window.addEventListener('scroll', function () { if (mode === 'site' && touched) lastActivity = Date.now(); }, { passive: true });
+  ['touchend', 'click'].forEach(function (t) { document.addEventListener(t, onGesture, { capture: true, passive: true }); });
   window.addEventListener('keydown', function (e) {
-    if (e.key === 'm' || e.key === 'M' || e.key === 'ㅡ') { setSound(!soundOn || audioBlocked); return; }
     if (mode === 'video') { e.preventDefault(); leaveVideo(true); }
   });
   setInterval(function () {
@@ -249,8 +264,7 @@ var HINT_TEXT      = 'TOUCH TO EXPLORE';
   window.osmiumKiosk = { showVideo: showVideo, leaveVideo: leaveVideo,
     get mode() { return mode; }, get fresh() { return fresh; }, get touched() { return touched; },
     set idle(s) { IDLE_SECONDS = s; }, set siteIdle(s) { SITE_SECONDS = s; },
-    get state() { return { mode: mode, muted: reel.muted, paused: reel.paused, blocked: audioBlocked, unlocked: unlocked, volOk: VOLUME_OK, t: reel.currentTime, w: reel.videoWidth }; } };
-  updateSoundBtn();
+    get state() { return { mode: mode, muted: reel.muted, paused: reel.paused, blocked: audioBlocked, blessed: blessed, volOk: VOLUME_OK, t: reel.currentTime, w: reel.videoWidth }; } };
   keepAwake();
   if (mode === 'enter') {                            // 홈을 새로 연 직후: 검은 화면 → 서서히 홈
     mode = 'site'; saveMode('site');
